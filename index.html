@@ -41,8 +41,8 @@ function program(vs, fs) {
   return p;
 }
 const meshProg = program(
-  'layout(location=0) in vec3 p;layout(location=1) in vec3 c;uniform mat4 m;out vec3 v;void main(){v=c;gl_Position=m*vec4(p,1.);}',
-  'in vec3 v;uniform float a,k;out vec4 o;void main(){o=vec4(mix(v,vec3(1.,.7,.22),k)*a,a);}');
+  'layout(location=0) in vec3 p;layout(location=1) in vec3 c;uniform mat4 m;out vec3 v,w;void main(){v=c;w=p;gl_Position=m*vec4(p,1.);gl_PointSize=16./gl_Position.w;}',
+  'in vec3 v,w;uniform float a,k;out vec4 o;void main(){vec3 n=normalize(cross(dFdx(w),dFdy(w)));float l=.7+.3*abs(dot(n,normalize(vec3(.4,1.,.25))));o=vec4((k>.5?vec3(1.,.7,.22):v*l)*a,a);}');
 const camProg = program(
   'out vec2 u;void main(){u=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(u*2.-1.,0.,1.);}',
   'uniform sampler2D s;in vec2 u;out vec4 o;void main(){o=texture(s,u);}');
@@ -52,7 +52,7 @@ const uM = gl.getUniformLocation(meshProg, 'm'), uA = gl.getUniformLocation(mesh
 const MAX = 500000;
 const P = new Float32Array(MAX * 3), C = new Uint8Array(MAX * 3), I = new Uint32Array(MAX * 6);
 let nV = 0, nI = 0;
-const seen = new Set();
+let nP = 0, prev, speed = 0;
 const vao = gl.createVertexArray();
 gl.bindVertexArray(vao);
 function attr(loc, data, type, norm) {
@@ -69,7 +69,7 @@ gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, I.byteLength, gl.DYNAMIC_DRAW);
 gl.bindVertexArray(null);
 
 // Small copy of the camera image, used for vertex colors
-const CW = 90, CH = 180, rgba = new Uint8Array(CW * CH * 4);
+const CW = 180, CH = 360, rgba = new Uint8Array(CW * CH * 4);
 const fbo = gl.createFramebuffer(), tex = gl.createTexture();
 gl.bindTexture(gl.TEXTURE_2D, tex);
 gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, CW, CH);
@@ -93,48 +93,128 @@ function readColors(view) {
   return rgba;
 }
 
-// Turn one depth frame into triangles, only where nothing was scanned yet
-const GW = 40, GH = 72, VOX = 0.05;
-const key = (x, y, z) => Math.round(x / VOX) + ',' + Math.round(y / VOX) + ',' + Math.round(z / VOX);
-function addFrame(view, depth, colors) {
-  const pr = view.projectionMatrix, m = view.transform.matrix, pts = [], fresh = [];
-  for (let j = 0; j < GH; j++) for (let i = 0; i < GW; i++) {
-    const x = (i + .5) / GW, y = (j + .5) / GH, d = depth.getDepthInMeters(x, y);
-    if (!(d > .25 && d < 5)) { pts.push(null); continue; }
+// Fuse every depth frame into a voxel grid of signed distances (8x8x8 blocks)
+const GW = 90, GH = 160, VOX = 0.03, TR = 0.09, MINW = 0.35;
+const blocks = new Map(), D = new Float32Array(GW * GH);
+function block(x, y, z, make) {
+  const k = (x >> 3) + 512 + ((y >> 3) + 512) * 1024 + ((z >> 3) + 512) * 1048576;
+  let b = blocks.get(k);
+  if (!b && make) blocks.set(k, b = {x: x >> 3 << 3, y: y >> 3 << 3, z: z >> 3 << 3, s: new Float32Array(512), w: new Float32Array(512), c: new Float32Array(1536), cw: new Float32Array(512), dot: new Uint8Array(512)});
+  return b;
+}
+const at = (x, y, z) => (x & 7) | (y & 7) << 3 | (z & 7) << 6;
+
+function integrate(view, depth, colors) {
+  const pr = view.projectionMatrix, m = view.transform.matrix, p0 = nP;
+  for (let n = 0; n < GW * GH; n++) D[n] = depth.getDepthInMeters((n % GW + .5) / GW, (Math.floor(n / GW) + .5) / GH);
+  for (let j = 1; j < GH - 1; j++) for (let i = 1; i < GW - 1; i++) {
+    const n = j * GW + i, d = D[n], jump = .04 * d;
+    // skip far points and "flying pixels" on object edges
+    if (!(d > .3 && d < 4) || [n - 1, n + 1, n - GW, n + GW].some(q => Math.abs(D[q] - d) > jump)) continue;
+    const x = (i + .5) / GW, y = (j + .5) / GH;
     const vx = d * (2 * x - 1 + pr[8]) / pr[0], vy = d * (1 - 2 * y + pr[9]) / pr[5], vz = -d;
-    pts.push({d, x, y, id: -1, w: [0, 1, 2].map(r => m[r] * vx + m[4 + r] * vy + m[8 + r] * vz + m[12 + r])});
-  }
-  const v0 = nV, i0 = nI;
-  function vertex(q) {
-    if (q.id < 0) {
-      q.id = nV++;
-      P.set(q.w, q.id * 3);
-      const o = colors ? (Math.floor((1 - q.y) * CH) * CW + Math.floor(q.x * CW)) * 4 : -1;
-      C.set(o < 0 ? [180, 180, 180] : [colors[o], colors[o + 1], colors[o + 2]], q.id * 3);
+    const [px, py, pz] = [0, 1, 2].map(r => m[r] * vx + m[4 + r] * vy + m[8 + r] * vz + m[12 + r]);
+    const len = Math.hypot(px - m[12], py - m[13], pz - m[14]);
+    const rx = (px - m[12]) / len, ry = (py - m[13]) / len, rz = (pz - m[14]) / len;
+    const wt = Math.min(1, 1 / (d * d)); // close observations count more
+    const o = colors ? (Math.floor((1 - y) * CH) * CW + Math.floor(x * CW)) * 4 : -1;
+    for (let t = -TR; t <= TR; t += VOX) {
+      const X = Math.round((px + rx * t) / VOX), Y = Math.round((py + ry * t) / VOX), Z = Math.round((pz + rz * t) / VOX);
+      const sdf = (px - X * VOX) * rx + (py - Y * VOX) * ry + (pz - Z * VOX) * rz;
+      if (sdf < -TR) continue;
+      const b = block(X, Y, Z, true), k = at(X, Y, Z), W = b.w[k];
+      b.s[k] = (b.s[k] * W + Math.min(sdf, TR) * wt) / (W + wt);
+      b.w[k] = Math.min(W + wt, 30);
+      if (Math.abs(sdf) < VOX * 1.5) {
+        const cw = b.cw[k];
+        for (let q = 0; q < 3; q++) b.c[k * 3 + q] = (b.c[k * 3 + q] * cw + (o < 0 ? 180 : colors[o + q]) * wt) / (cw + wt);
+        b.cw[k] = Math.min(cw + wt, 8);
+      }
+      if (!b.dot[k] && b.w[k] > MINW && Math.abs(b.s[k]) < VOX / 2 && nP < MAX) {
+        b.dot[k] = 1;
+        P.set([X * VOX, Y * VOX, Z * VOX], nP++ * 3);
+      }
     }
-    return q.id;
   }
-  for (let j = 0; j < GH - 1; j++) for (let i = 0; i < GW - 1; i++) {
-    const n = j * GW + i, a = pts[n], b = pts[n + 1], c = pts[n + GW], e = pts[n + GW + 1];
-    if (!a || !b || !c || !e || nV > MAX - 4) continue;
-    const near = Math.min(a.d, b.d, c.d, e.d), far = Math.max(a.d, b.d, c.d, e.d);
-    if (far - near > .03 + .05 * near) continue; // edge of an object
-    const mid = [0, 1, 2].map(r => (a.w[r] + b.w[r] + c.w[r] + e.w[r]) / 4);
-    if (seen.has(key(...mid))) continue;
-    for (const s of [-1, 0, 1]) fresh.push(key(...mid.map((v, r) => v + (v - m[12 + r]) * s * VOX / near)));
-    I.set([vertex(a), vertex(c), vertex(b), vertex(b), vertex(c), vertex(e)], nI);
+  if (nP > p0) {
+    gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);
+    gl.bufferSubData(gl.ARRAY_BUFFER, p0 * 12, P, p0 * 3, (nP - p0) * 3);
+  }
+}
+
+// Surface Nets: one continuous mesh from the whole grid
+function build() {
+  nV = nI = 0;
+  const cells = [], ids = new Map(), val = new Float32Array(8);
+  const ck = (x, y, z) => x + 2048 + (y + 2048) * 4096 + (z + 2048) * 16777216;
+  for (const b of blocks.values()) for (let n = 0; n < 512; n++) {
+    if (b.w[n] < MINW) continue;
+    const i = n & 7, j = n >> 3 & 7, l = n >> 6, x = b.x + i, y = b.y + j, z = b.z + l;
+    let mask = 0, ok = true, r = 0, g = 0, bl = 0, cn = 0;
+    for (let c = 0; c < 8 && ok; c++) {
+      const X = x + (c & 1), Y = y + (c >> 1 & 1), Z = z + (c >> 2);
+      const q = i < 7 && j < 7 && l < 7 ? b : block(X, Y, Z), k = at(X, Y, Z);
+      if (!q || q.w[k] < MINW) { ok = false; break; }
+      val[c] = q.s[k];
+      if (val[c] < 0) mask |= 1 << c;
+      if (q.cw[k]) { r += q.c[k * 3]; g += q.c[k * 3 + 1]; bl += q.c[k * 3 + 2]; cn++; }
+    }
+    if (!ok || !mask || mask === 255 || nV >= MAX) continue;
+    const sum = [0, 0, 0];
+    let cnt = 0;
+    for (let a = 0; a < 8; a++) for (let axis = 0; axis < 3; axis++) {
+      const e = a | 1 << axis;
+      if (e === a || (val[a] < 0) === (val[e] < 0)) continue;
+      for (let q = 0; q < 3; q++) sum[q] += q === axis ? val[a] / (val[a] - val[e]) : a >> q & 1;
+      cnt++;
+    }
+    P.set([x, y, z].map((v, q) => (v + sum[q] / cnt) * VOX), nV * 3);
+    C.set(cn ? [r / cn, g / cn, bl / cn] : [128, 128, 128], nV * 3);
+    ids.set(ck(x, y, z), nV++);
+    cells.push([x, y, z, mask]);
+  }
+  for (const [x, y, z, mask] of cells) for (let a = 0; a < 3; a++) {
+    if ((mask & 1) === (mask >> (1 << a) & 1) || nI + 6 > I.length) continue;
+    const u = [x, y, z], v = [x, y, z], w = [x, y, z];
+    u[(a + 1) % 3]--; v[(a + 1) % 3]--; v[(a + 2) % 3]--; w[(a + 2) % 3]--;
+    const A = ids.get(ck(x, y, z)), B = ids.get(ck(...u)), E = ids.get(ck(...v)), F = ids.get(ck(...w));
+    if (B === undefined || E === undefined || F === undefined) continue;
+    I.set(mask & 1 ? [A, B, E, A, E, F] : [A, E, B, A, F, E], nI);
     nI += 6;
   }
-  fresh.forEach(k => seen.add(k));
-  if (nV > v0) {
-    gl.bindVertexArray(vao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);
-    gl.bufferSubData(gl.ARRAY_BUFFER, v0 * 12, P, v0 * 3, (nV - v0) * 3);
-    gl.bindBuffer(gl.ARRAY_BUFFER, colBuf);
-    gl.bufferSubData(gl.ARRAY_BUFFER, v0 * 3, C, v0 * 3, (nV - v0) * 3);
-    gl.bufferSubData(gl.ELEMENT_ARRAY_BUFFER, i0 * 4, I, i0, nI - i0);
-    gl.bindVertexArray(null);
+  // remove small floating fragments
+  const par = new Int32Array(nV).map((_, i) => i), size = new Int32Array(nV);
+  const find = i => { while (par[i] !== i) i = par[i] = par[par[i]]; return i; };
+  for (let i = 0; i < nI; i += 3) for (const k of [1, 2]) { const r = find(I[i + k]); par[r] = find(I[i]); }
+  for (let i = 0; i < nI; i += 3) size[find(I[i])]++;
+  let n = 0;
+  for (let i = 0; i < nI; i += 3) if (size[find(I[i])] > 300) { I.copyWithin(n, i, i + 3); n += 3; }
+  nI = n;
+  const map = new Int32Array(nV);
+  for (let i = 0; i < nI; i++) map[I[i]] = 1;
+  let m = 0;
+  for (let v = 0; v < nV; v++) if (map[v]) { P.copyWithin(m * 3, v * 3, v * 3 + 3); C.copyWithin(m * 3, v * 3, v * 3 + 3); map[v] = m++; }
+  for (let i = 0; i < nI; i++) I[i] = map[I[i]];
+  nV = m;
+  // Taubin smoothing: removes ripples without shrinking the room
+  const acc = new Float32Array(nV * 3), deg = new Float32Array(nV);
+  for (const f of [.5, -.53, .5, -.53, .5, -.53]) {
+    acc.fill(0); deg.fill(0);
+    for (let i = 0; i < nI; i++) {
+      const a = I[i], b = I[i - i % 3 + (i + 1) % 3];
+      for (let q = 0; q < 3; q++) { acc[a * 3 + q] += P[b * 3 + q]; acc[b * 3 + q] += P[a * 3 + q]; }
+      deg[a]++; deg[b]++;
+    }
+    for (let v = 0; v < nV * 3; v++) P[v] += f * (acc[v] / deg[v / 3 | 0] - P[v]);
   }
+  if (!nI) return;
+  gl.bindVertexArray(vao);
+  gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);
+  gl.bufferSubData(gl.ARRAY_BUFFER, 0, P, 0, nV * 3);
+  gl.bindBuffer(gl.ARRAY_BUFFER, colBuf);
+  gl.bufferSubData(gl.ARRAY_BUFFER, 0, C, 0, nV * 3);
+  gl.bufferSubData(gl.ELEMENT_ARRAY_BUFFER, 0, I, 0, nI);
+  gl.bindVertexArray(null);
 }
 
 function draw(matrix, alpha, tint) {
@@ -158,21 +238,34 @@ function onFrame(t, frame) {
   const pose = frame.getViewerPose(refSpace);
   if (!pose) return;
   t0 = t0 || t;
+  // motion blur ruins depth and color, so fast frames are skipped
+  const m = pose.transform.matrix;
+  if (prev) {
+    const dt = Math.max(1, t - prev.t) / 1000;
+    const turn = Math.acos(Math.min(1, m[8] * prev.m[8] + m[9] * prev.m[9] + m[10] * prev.m[10]));
+    const move = Math.hypot(m[12] - prev.m[12], m[13] - prev.m[13], m[14] - prev.m[14]);
+    speed = speed * .8 + (turn + move) / dt * .2;
+  }
+  prev = {t, m: m.slice()};
   const layer = session.renderState.baseLayer;
   for (const view of pose.views) {
-    if (t - t0 > 2000 && t - last > 300) {
-      const depth = frame.getDepthInformation(view);
-      if (depth) {
-        last = t;
-        addFrame(view, depth, readColors(view));
-        msg.textContent = 'Веди телефон плавно. Собрано: ' + Math.round(nI / 3000) + ' тыс. треугольников';
-      }
+    if (t - t0 > 1500 && t - last > 200) {
+      last = t;
+      const depth = speed < .9 && frame.getDepthInformation(view);
+      if (depth) integrate(view, depth, readColors(view));
+      msg.textContent = speed < .9 ? 'Веди плавно, пока всё не покроется точками' : 'Медленнее!';
     }
     gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
     const vp = layer.getViewport(view);
     gl.viewport(vp.x, vp.y, vp.width, vp.height);
-    gl.disable(gl.CULL_FACE);
-    draw(mul(view.projectionMatrix, view.transform.inverse.matrix), .35, .8);
+    gl.disable(gl.DEPTH_TEST);
+    gl.useProgram(meshProg);
+    gl.uniformMatrix4fv(uM, false, mul(view.projectionMatrix, view.transform.inverse.matrix));
+    gl.uniform1f(uA, .8);
+    gl.uniform1f(uK, 1);
+    gl.bindVertexArray(vao);
+    gl.drawArrays(gl.POINTS, 0, nP);
+    gl.bindVertexArray(null);
   }
 }
 
@@ -184,9 +277,15 @@ $('scan').onclick = async () => {
       domOverlay: {root: $('ui')},
       depthSensing: {usagePreference: ['cpu-optimized'], dataFormatPreference: ['luminance-alpha', 'float32']}
     });
-    nV = nI = t0 = last = 0;
-    seen.clear();
-    session.onend = finish;
+    nV = nI = nP = t0 = last = speed = 0;
+    prev = null;
+    blocks.clear();
+    session.onend = () => {
+      session = null;
+      $('stop').hidden = true;
+      msg.textContent = 'Строю модель, подожди несколько секунд…';
+      setTimeout(() => { build(); finish(); }, 50);
+    };
     session.updateRenderState({baseLayer: new XRWebGLLayer(session, gl)});
     refSpace = await session.requestReferenceSpace('local');
     binding = window.XRWebGLBinding ? new XRWebGLBinding(session, gl) : null;
